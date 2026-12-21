@@ -5,7 +5,7 @@
 - `.github/workflows/ci-cd.yml` runs caller CI and builds Python and OCI artifacts. `publish-docker.yml` publishes the OCI artifact.
 - `.github/workflows/workflow-smoke.yml` runs the PR smoke checks. Its fixture and the release and publication regression tests live in `tests/workflow-smoke/`.
 - `.github/workflows/release-labels.yml` validates PR labels. `.github/workflows/release-workflows.yml` calls `.github/scripts/release-workflows.py` to tag and publish the shared workflows.
-- `renovate.json` controls dependency updates. `.github/rulesets/main-smoke-check.json` defines the checks and approvals on `main`.
+- `renovate.json` controls dependency updates. `.github/rulesets/main-smoke-check.json` defines the required checks on `main`.
 
 ## Local development
 
@@ -37,4 +37,4 @@ Keep smoke tests under `tests/workflow-smoke/tests/`, with `test_*.py` filenames
 
 ## Pull requests
 
-Use short, imperative commit subjects. Describe caller impact and checks run in the PR. The `main` ruleset requires an up-to-date branch, an approving review, and passing **Workflow smoke checks** and **Release label** checks. Changes to [owned paths](.github/CODEOWNERS) require a code owner’s approval. Apply at least one of `major`, `minor`, or `patch`. See the [release instructions](README.md#release-a-workflow-version) for examples.
+Use short, imperative commit subjects. Describe caller impact and checks run in the PR. The `main` ruleset requires an up-to-date branch and passing **Workflow smoke checks** and **Release label** checks. Apply at least one of `major`, `minor`, or `patch`. See the [release instructions](README.md#release-a-workflow-version) for examples.
