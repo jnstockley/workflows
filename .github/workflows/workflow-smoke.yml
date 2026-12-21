@@ -1,0 +1,102 @@
+---
+name: Workflow smoke tests
+
+"on":
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflow-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint GitHub Actions workflows
+        # actionlint 1.7.12 predates GitHub's concurrency queue option.
+        run: |
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 \
+            -ignore 'unexpected key "queue" for "concurrency" section'
+
+  smoke-ci:
+    uses: ./.github/workflows/ci-cd.yml
+    with:
+      python-version: "3.12"
+      project-directory: tests/workflow-smoke
+      artifact-retention-days: 1
+
+  smoke-result:
+    name: Workflow smoke checks
+    if: always()
+    needs: [workflow-lint, smoke-ci]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require successful CI and both artifact IDs
+        env:
+          LINT_RESULT: ${{ needs.workflow-lint.result }}
+          CI_RESULT: ${{ needs.smoke-ci.result }}
+          PYTHON_ARTIFACT: ${{ needs.smoke-ci.outputs.python-artifact-id }}
+          DOCKER_ARTIFACT: ${{ needs.smoke-ci.outputs.docker-artifact-id }}
+        run: |
+          if [[ "$LINT_RESULT" != success || "$CI_RESULT" != success ]]; then
+            echo "::error::Workflow lint: $LINT_RESULT. Reusable CI: $CI_RESULT."
+            exit 1
+          fi
+          if [[ ! "$PYTHON_ARTIFACT" =~ ^[0-9]+$ || ! "$DOCKER_ARTIFACT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Reusable CI did not return valid IDs for both build artifacts."
+            exit 1
+          fi
+      - name: Download Python distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.smoke-ci.outputs.python-artifact-id }}
+          path: ${{ runner.temp }}/smoke-python
+          digest-mismatch: error
+      - name: Install and import the built wheel
+        env:
+          BUILD_VERSION: ${{ needs.smoke-ci.outputs.docker-version-tag }}
+        run: |
+          dist="$RUNNER_TEMP/smoke-python/workflow_smoke-$BUILD_VERSION"
+          tar -tzf "$dist.tar.gz" >/dev/null
+          python3 -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install \
+            --no-index --no-deps "$dist-py3-none-any.whl"
+          "$RUNNER_TEMP/smoke-venv/bin/python" -c \
+            'from workflow_smoke import message; assert message() == "workflow smoke test"'
+      - name: Download OCI image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.smoke-ci.outputs.docker-artifact-id }}
+          path: ${{ runner.temp }}/smoke-docker
+          digest-mismatch: error
+      - name: Copy OCI archive locally and check both platforms
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+          source="oci-archive:$RUNNER_TEMP/smoke-docker/image.tar"
+          image="oci:$RUNNER_TEMP/smoke-oci:smoke"
+          skopeo inspect --raw "$source" > "$RUNNER_TEMP/source-manifest.json"
+          skopeo copy --all --preserve-digests "$source" "$image"
+          skopeo inspect --raw "$image" > "$RUNNER_TEMP/copied-manifest.json"
+          source_digest="$(skopeo manifest-digest "$RUNNER_TEMP/source-manifest.json")"
+          copied_digest="$(skopeo manifest-digest "$RUNNER_TEMP/copied-manifest.json")"
+          if [[ "$source_digest" != "$copied_digest" ]]; then
+            echo "::error::The OCI copy changed the image manifest digest."
+            exit 1
+          fi
+          jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture]
+            | index("amd64") != null and index("arm64") != null
+          ' "$RUNNER_TEMP/copied-manifest.json"

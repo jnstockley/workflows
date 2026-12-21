@@ -1,0 +1,291 @@
+---
+name: Python CI/CD
+
+"on":
+  workflow_call:
+    inputs:
+      python-version:
+        description: Python version override. Defaults to setup-python's version discovery.
+        type: string
+      project-directory:
+        description: Project directory relative to the caller repository.
+        type: string
+        default: .
+      lint-command:
+        description: Shell command to lint the checked-out project.
+        type: string
+        default: |
+          project="$PWD"
+          cd "$GITHUB_WORKSPACE"
+          uv run --project "$project" --no-sync ruff check --no-respect-gitignore --no-fix --output-format=github .
+          uv run --project "$project" --no-sync ruff format --no-respect-gitignore --check .
+          git ls-files -z | {
+            shell_files=()
+            shell_shebang='^#![[:space:]]*(/[^[:space:]]*/)?(env([[:space:]]+-S)?[[:space:]]+)?(sh|bash|dash|ash|ksh|mksh)([[:space:]]|$)'
+            while IFS= read -r -d '' file; do
+              [[ -f "$file" && ! -L "$file" ]] || continue
+              case "$file" in
+                *.sh|*.bash|*.ksh|*.mksh|*.bashrc|*.bash_profile|*.bash_login|*.bash_logout)
+                  shell_files+=("$file")
+                  continue
+                  ;;
+              esac
+              IFS= read -r -n 256 first_line < "$file" || true
+              if [[ "$first_line" =~ $shell_shebang ]]; then
+                shell_files+=("$file")
+              fi
+            done
+            if (( ${#shell_files[@]} )); then
+              printf '%s\0' "${shell_files[@]}" | xargs -0 -r shellcheck -x -S style --
+              printf '%s\0' "${shell_files[@]}" | xargs -0 -r shfmt --diff -i 4 -ci --
+            fi
+          }
+          git ls-files -z -- '*.yml' '*.yaml' | xargs -0 -r yamllint --strict --
+      test-command:
+        description: Shell command to test the checked-out project.
+        type: string
+        default: >-
+          uv run --no-sync python -m pytest -ra --strict-config --strict-markers
+          --cov=src --cov-branch --cov-report=term-missing --cov-report=xml:coverage.xml
+          --junitxml=junit.xml
+      build-python:
+        description: Build and upload a Python wheel and source distribution.
+        type: boolean
+        default: true
+      build-docker:
+        description: Build and upload a multi-platform OCI image.
+        type: boolean
+        default: true
+      artifact-retention-days:
+        description: Days to retain the build artifacts, subject to the caller's repository policy.
+        type: number
+        default: 7
+      dockerfile:
+        description: Dockerfile path relative to the project directory.
+        type: string
+        default: Dockerfile
+      docker-platforms:
+        description: Comma-separated Docker build platforms.
+        type: string
+        default: linux/amd64,linux/arm64
+      docker-hardened-images:
+        description: Authenticate to dhi.io and skip the Docker build on fork or Dependabot pull requests.
+        type: boolean
+        default: false
+    secrets:
+      codecov-token:
+        description: Optional Codecov upload token.
+      dhi-username:
+        description: Docker ID for authenticating to dhi.io.
+      dhi-token:
+        description: Read-only Docker token for pulling dhi.io base images.
+    outputs:
+      python-artifact-id:
+        description: Immutable artifact ID of the wheel and source distribution, when built.
+        value: ${{ jobs.build.outputs.python-artifact-id }}
+      docker-artifact-id:
+        description: Immutable artifact ID of the OCI image, when built.
+        value: ${{ jobs.build.outputs.docker-artifact-id }}
+      docker-version-tag:
+        description: Version tag for the OCI image.
+        value: ${{ jobs.build.outputs.version-tag }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: ${{ inputs.python-version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+      - name: Install external linters
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y yamllint shellcheck shfmt
+      - run: uv sync --locked
+        working-directory: ${{ inputs.project-directory }}
+        env:
+          UV_PYTHON: ${{ inputs.python-version != '' && steps.python.outputs.python-path || '' }}
+      - name: Lint
+        working-directory: ${{ inputs.project-directory }}
+        env:
+          LINT_COMMAND: ${{ inputs.lint-command }}
+          UV_PYTHON: ${{ inputs.python-version != '' && steps.python.outputs.python-path || '' }}
+        run: bash -e -o pipefail -c "$LINT_COMMAND"
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: ${{ inputs.python-version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+      - run: uv sync --locked
+        working-directory: ${{ inputs.project-directory }}
+        env:
+          UV_PYTHON: ${{ inputs.python-version != '' && steps.python.outputs.python-path || '' }}
+      - name: Test
+        working-directory: ${{ inputs.project-directory }}
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+          UV_PYTHON: ${{ inputs.python-version != '' && steps.python.outputs.python-path || '' }}
+        run: |
+          export PYTHONPATH="src/${PYTHONPATH:+:$PYTHONPATH}"
+          mkdir -p logs
+          bash -e -o pipefail -c "$TEST_COMMAND"
+      - name: Upload coverage to Codecov
+        if: env.CODECOV_TOKEN != '' && hashFiles(format('{0}/coverage.xml', inputs.project-directory)) != ''
+        env:
+          CODECOV_TOKEN: ${{ secrets.codecov-token }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: ${{ format('{0}/coverage.xml', inputs.project-directory) }}
+
+  build:
+    if: inputs.build-python || inputs.build-docker
+    runs-on: ubuntu-latest
+    outputs:
+      python-artifact-id: ${{ steps.python-artifact.outputs.artifact-id }}
+      docker-artifact-id: ${{ steps.docker-artifact.outputs.artifact-id }}
+      version-tag: ${{ steps.version.outputs.version-tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select build targets
+        id: targets
+        env:
+          BUILD_DOCKER: ${{ inputs.build-docker }}
+          REQUIRES_DHI: ${{ inputs.docker-hardened-images }}
+          RESTRICTED_PR: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]') }}
+        run: |
+          if [[ "$BUILD_DOCKER" != true ]]; then
+            exit 0
+          fi
+          if [[ "$REQUIRES_DHI" == true && "$RESTRICTED_PR" == true ]]; then
+            echo "::notice::Skipping Docker build because this pull request cannot access DHI credentials."
+            exit 0
+          fi
+          echo "docker=true" >> "$GITHUB_OUTPUT"
+      - name: Compute build version
+        id: version
+        if: inputs.build-python || steps.targets.outputs.docker == 'true'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          BUILD_DOCKER: ${{ steps.targets.outputs.docker }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            version="${RELEASE_TAG#v}"
+            version_tag="$RELEASE_TAG"
+          else
+            commit_time="$(git show -s --format=%ct HEAD)"
+            version="$(date -u -d "@$commit_time" +'%Y%m%d%H%M%S').dev${GITHUB_RUN_ID}"
+            version_tag="$version"
+          fi
+          if [[ "$BUILD_DOCKER" == true && ! "$version_tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Expected a release tag compatible with Docker tags."
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "version-tag=$version_tag"
+            echo "artifact-suffix=$(cat /proc/sys/kernel/random/uuid)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: steps.targets.outputs.docker == 'true'
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.targets.outputs.docker == 'true'
+        with:
+          version: v0.37.2
+          driver-opts: image=docker.io/moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - name: Log in to Docker Hardened Images
+        id: dhi-login
+        if: steps.targets.outputs.docker == 'true' && inputs.docker-hardened-images
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.dhi-username }}
+          password: ${{ secrets.dhi-token }}
+          logout: false
+      - name: Generate OCI metadata
+        if: steps.targets.outputs.docker == 'true'
+        id: docker-metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          tags: type=raw,value=${{ steps.version.outputs.version }}
+          labels: org.opencontainers.image.vendor=${{ github.repository_owner }}
+          annotations: org.opencontainers.image.vendor=${{ github.repository_owner }}
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index,manifest
+      - name: Build Docker image
+        if: steps.targets.outputs.docker == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: ${{ inputs.project-directory }}
+          file: ${{ format('{0}/{1}', inputs.project-directory, inputs.dockerfile) }}
+          platforms: ${{ inputs.docker-platforms }}
+          build-args: VERSION=${{ steps.version.outputs.version }}
+          labels: ${{ steps.docker-metadata.outputs.labels }}
+          annotations: ${{ steps.docker-metadata.outputs.annotations }}
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
+      - name: Log out of Docker Hardened Images
+        if: always() && steps.dhi-login.outcome == 'success'
+        run: docker logout dhi.io
+      - name: Upload OCI image
+        if: steps.targets.outputs.docker == 'true'
+        id: docker-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-image-${{ steps.version.outputs.artifact-suffix }}
+          path: ${{ runner.temp }}/image.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact-retention-days }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: inputs.build-python
+        id: python
+        with:
+          python-version: ${{ inputs.python-version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: inputs.build-python
+        with:
+          version: "0.13.15"
+      - name: Build Python distributions
+        if: inputs.build-python
+        working-directory: ${{ inputs.project-directory }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UV_PYTHON: ${{ inputs.python-version != '' && steps.python.outputs.python-path || '' }}
+        run: |
+          uv version --frozen -- "$VERSION"
+          uv build --no-sources --out-dir "$RUNNER_TEMP/python-dist"
+      - name: Upload Python distributions
+        if: inputs.build-python
+        id: python-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist-${{ steps.version.outputs.artifact-suffix }}
+          path: |
+            ${{ runner.temp }}/python-dist/*.whl
+            ${{ runner.temp }}/python-dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact-retention-days }}

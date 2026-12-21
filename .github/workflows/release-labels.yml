@@ -1,0 +1,31 @@
+---
+name: PR release labels
+
+"on":
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: pr-release-label-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  release-label:
+    name: Release label
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a version label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          has_label="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+            --jq 'any(.labels[]; .name == "major" or .name == "minor" or .name == "patch")')"
+          if [[ "$has_label" != true ]]; then
+            echo "::error::Add a major, minor, or patch label before merging."
+            exit 1
+          fi

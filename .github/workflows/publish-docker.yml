@@ -1,0 +1,196 @@
+---
+name: Publish Docker image
+
+"on":
+  workflow_call:
+    inputs:
+      artifact-id:
+        description: OCI image artifact ID returned by the CI workflow in this run.
+        type: string
+        required: true
+      version-tag:
+        description: Docker version tag returned by the CI workflow.
+        type: string
+        required: true
+      publish-ghcr:
+        description: Publish to GHCR under the caller repository name.
+        type: boolean
+        default: false
+      docker-hub-image:
+        description: Optional Docker Hub image in namespace/repository form.
+        type: string
+      update-docker-hub-description:
+        description: Update the Docker Hub description and README for the current release.
+        type: boolean
+        default: false
+      publish-branch:
+        description: Branch whose pushes can publish development images.
+        type: string
+        default: main
+    secrets:
+      docker-hub-username:
+        description: Docker Hub username for publishing.
+      docker-hub-token:
+        description: Docker Hub token for publishing.
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    if: >-
+      inputs.artifact-id != '' &&
+      (inputs.publish-ghcr || inputs.docker-hub-image != '') &&
+      ((github.event_name == 'release' && github.event.action == 'published') ||
+       (github.event_name == 'push' && github.ref == format('refs/heads/{0}', inputs.publish-branch)))
+    runs-on: ubuntu-latest
+    environment: docker
+    concurrency:
+      group: docker-publish-${{ github.repository }}
+      queue: max
+    steps:
+      - name: Validate publication targets
+        env:
+          VERSION_TAG: ${{ inputs.version-tag }}
+          DOCKER_HUB_IMAGE: ${{ inputs.docker-hub-image }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ ! "$VERSION_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Invalid Docker version tag."
+            exit 1
+          fi
+          case "$VERSION_TAG" in
+            dev|latest|testing)
+              echo "::error::The version tag must differ from the Docker channel tags."
+              exit 1
+              ;;
+          esac
+          if [[ "$GITHUB_EVENT_NAME" == release && "$VERSION_TAG" != "$RELEASE_TAG" ]]; then
+            echo "::error::The Docker version tag must match the published release tag."
+            exit 1
+          fi
+          if [[ -n "$DOCKER_HUB_IMAGE" && ! "$DOCKER_HUB_IMAGE" =~ ^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "::error::docker-hub-image must be in namespace/repository form."
+            exit 1
+          fi
+      - name: Download OCI image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.artifact-id }}
+          path: ${{ runner.temp }}/docker-image
+          digest-mismatch: error
+      - name: Install Skopeo
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+      - name: Log in to GHCR
+        if: inputs.publish-ghcr
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Log in to Docker Hub
+        if: inputs.docker-hub-image != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.docker-hub-username }}
+          password: ${{ secrets.docker-hub-token }}
+      - name: Publish Docker tags
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCI_ARCHIVE: ${{ runner.temp }}/docker-image/image.tar
+          PUBLISH_GHCR: ${{ inputs.publish-ghcr }}
+          DOCKER_HUB_IMAGE: ${{ inputs.docker-hub-image }}
+          VERSION_TAG: ${{ inputs.version-tag }}
+          PUBLISH_BRANCH: ${{ inputs.publish-branch }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          images=()
+          if [[ "$PUBLISH_GHCR" == true ]]; then
+            repository="$(jq -rn --arg repository "$GITHUB_REPOSITORY" '$repository | ascii_downcase')"
+            images+=("ghcr.io/$repository")
+          fi
+          if [[ -n "$DOCKER_HUB_IMAGE" ]]; then
+            images+=("docker.io/$DOCKER_HUB_IMAGE")
+          fi
+
+          auth_file="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+          source="oci-archive:$OCI_ARCHIVE"
+          pending=()
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            manifest="$(mktemp "$RUNNER_TEMP/manifest.XXXXXX")"
+            error="$(mktemp "$RUNNER_TEMP/registry.XXXXXX")"
+            trap 'rm -f -- "$manifest" "$error"' EXIT
+            skopeo inspect --raw "$source" > "$manifest"
+            source_digest="$(skopeo manifest-digest "$manifest")"
+            for image in "${images[@]}"; do
+              target="docker://$image:$VERSION_TAG"
+              if skopeo inspect --raw --authfile "$auth_file" "$target" > "$manifest" 2> "$error"; then
+                if [[ "$(skopeo manifest-digest "$manifest")" != "$source_digest" ]]; then
+                  echo "::error::$image:$VERSION_TAG already exists with a different digest."
+                  exit 1
+                fi
+              elif grep -Eiq 'manifest[ _]unknown|name[ _]unknown' "$error"; then
+                pending+=("$image")
+              else
+                cat "$error" >&2
+                exit 1
+              fi
+            done
+          else
+            pending=("${images[@]}")
+          fi
+          for image in "${pending[@]}"; do
+            skopeo copy --all --preserve-digests --authfile "$auth_file" "$source" "docker://$image:$VERSION_TAG"
+          done
+
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            channel=latest
+            if [[ "$PRERELEASE" == true ]]; then
+              channel=testing
+            fi
+            current_release="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -r --argjson prerelease "$PRERELEASE" '
+                flatten | map(select(.draft == false and .prerelease == $prerelease and .published_at != null))
+                | max_by([.published_at, .id]).id // empty
+              ')"
+            if [[ "$current_release" != "$RELEASE_ID" ]]; then
+              echo "::notice::A newer release owns the $channel channel."
+              exit 0
+            fi
+          else
+            channel=dev
+            branch="$(jq -rn --arg branch "$PUBLISH_BRANCH" '$branch | @uri')"
+            branch_head="$(gh api "repos/$GITHUB_REPOSITORY/branches/$branch" --jq '.commit.sha')"
+            if [[ "$branch_head" != "$GITHUB_SHA" ]]; then
+              echo "::notice::The publishing branch has moved past this build."
+              exit 0
+            fi
+          fi
+
+          for image in "${images[@]}"; do
+            skopeo copy --all --preserve-digests --authfile "$auth_file" "$source" "docker://$image:$channel"
+          done
+          echo "promoted=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: >-
+          github.event_name == 'release' && steps.publish.outputs.promoted == 'true' &&
+          inputs.docker-hub-image != '' && inputs.update-docker-hub-description
+        with:
+          persist-credentials: false
+      - name: Update Docker Hub description and README
+        if: >-
+          github.event_name == 'release' && steps.publish.outputs.promoted == 'true' &&
+          inputs.docker-hub-image != '' && inputs.update-docker-hub-description
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ secrets.docker-hub-username }}
+          password: ${{ secrets.docker-hub-token }}
+          repository: ${{ inputs.docker-hub-image }}
+          short-description: ${{ github.event.repository.description }}

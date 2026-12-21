@@ -1,0 +1,4 @@
+/.github/ @jnstockley
+/tests/workflow-smoke/ @jnstockley
+/.yamllint.yml @jnstockley
+/renovate.json @jnstockley
