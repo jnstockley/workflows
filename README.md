@@ -61,15 +61,14 @@ The workflow exposes `python-artifact-id`, `docker-artifact-id`, and `docker-ver
 ### Set up GitHub
 
 1. Push the initial files to `main` and make sure `main` is the default branch. Create the PR labels `major`, `minor`, and `patch` if they are missing.
-2. Add a second code owner with write access to [`.github/CODEOWNERS`](.github/CODEOWNERS) if the current owner opens their own PRs. PR authors need another reviewer, and changes to the workflows, smoke fixture, or other owned paths need a code owner’s approval.
-3. Open a labeled test PR and confirm **Workflow smoke checks** and **Release label** appear and pass. Import [`main-smoke-check.json`](.github/rulesets/main-smoke-check.json) under **Settings → Rulesets → New ruleset → Import a ruleset**. It requires both checks, an up-to-date branch, and one approving review. New changes can invalidate approval. [Import a GitHub ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/managing-rulesets-for-a-repository#importing-a-ruleset)
-4. Install the [Mend Renovate GitHub App](https://github.com/apps/renovate) for this repository after the ruleset is active. For local checks and contribution conventions, see [`AGENTS.md`](AGENTS.md).
+2. Open a labeled test PR and confirm **Workflow smoke checks** and **Release label** appear and pass. Import [`main-smoke-check.json`](.github/rulesets/main-smoke-check.json) under **Settings → Rulesets → New ruleset → Import a ruleset**. The ruleset requires a PR, both checks, and a branch that is up to date with `main`. [Import a GitHub ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/managing-rulesets-for-a-repository#importing-a-ruleset)
+3. Install the [Mend Renovate GitHub App](https://github.com/apps/renovate) for this repository after the ruleset is active. For local checks and contribution conventions, see [`AGENTS.md`](AGENTS.md).
 
 The read-only [smoke workflow](.github/workflows/workflow-smoke.yml) runs on PRs, including Renovate PRs. It checks workflow syntax, runs lint and tests, installs the built wheel, checks the source archive, and verifies the AMD64 and ARM64 manifests and their digest after an OCI copy. Tests exercise the Docker publisher and release script with test doubles. Authenticated publishing and integrations require separate verification.
 
 ### Renovate policy
 
-[`renovate.json`](renovate.json) waits for a verifiable dependency release timestamp at least seven days old. Eligible minor, patch, and digest PRs can automerge after required checks and approval. Renovate proposes patches separately so a `0.x` minor update awaiting review does not hold back an eligible patch.
+[`renovate.json`](renovate.json) waits for a verifiable dependency release timestamp at least seven days old. Eligible minor, patch, and digest PRs can automerge when both required checks pass on an up-to-date branch. Renovate proposes patches separately so a `0.x` minor update awaiting review does not hold back an eligible patch.
 
 A dependency’s major updates, minor updates while on `0.x`, and same-tag GitHub Action digest changes require a manual merge. An upstream tag can move after its original release timestamp, so that timestamp cannot establish the age of a new action SHA. The smoke fixture also uses a seven-day cutoff for uv dependency resolution.
 
