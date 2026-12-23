@@ -106,7 +106,7 @@ jobs:
           python-version: ${{ inputs.python-version }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.15"
+          version: "0.13.17"
       - name: Install external linters
         run: |
           sudo apt-get update
@@ -134,7 +134,7 @@ jobs:
           python-version: ${{ inputs.python-version }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.15"
+          version: "0.13.17"
       - run: uv sync --locked
         working-directory: ${{ inputs.project-directory }}
         env:
@@ -268,7 +268,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: inputs.build-python
         with:
-          version: "0.13.15"
+          version: "0.13.17"
       - name: Build Python distributions
         if: inputs.build-python
         working-directory: ${{ inputs.project-directory }}
